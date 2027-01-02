@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 
 #include "SlaveTatsNG_Interface.h"
@@ -45,7 +46,9 @@ namespace
     }
 
     // ---- redraw (game thread only) -------------------------------------
-    void Push(RE::FormID id, std::chrono::milliseconds delay, int retries = 5, bool dump = false);
+    enum class Kind { Redraw, Check, Equip };
+    void Push(RE::FormID id, std::chrono::milliseconds delay, int retries = 5, Kind kind = Kind::Redraw,
+        RE::FormID item = 0);
 
     bool HasTattoos(const slavetats::Addresses* st, RE::Actor* actor)
     {
@@ -104,6 +107,68 @@ namespace
         }
     }
 
+    // ---- refresh body armour when the overlay nodes are missing ----------
+    bool BodyNodeMissing(const slavetats::Addresses* st, RE::Actor* actor)
+    {
+        auto* root = actor->Get3D(false);
+        if (!root) {
+            return false;
+        }
+        for (int slot = 0; slot < 24; ++slot) {
+            if (st->get_applied_tattoo_in_slot(actor, RE::BSFixedString("Body"), slot) <= 0) {
+                continue;
+            }
+            const auto node = "Body [Ovl" + std::to_string(slot) + "]";
+            if (!root->GetObjectByName(RE::BSFixedString(node.c_str()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Check(RE::FormID id)
+    {
+        Dump(id);
+        const auto* st = slavetats::singleton::get()->iface;
+        auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
+        if (!st || !actor || !actor->Is3DLoaded() || !BodyNodeMissing(st, actor)) {
+            return;
+        }
+        // at most once per pass, so a body that never gets nodes cannot loop
+        static std::mutex                              lock;
+        static std::map<RE::FormID, Clock::time_point> last;
+        {
+            std::scoped_lock l(lock);
+            const auto it = last.find(id);
+            if (it != last.end() && Clock::now() - it->second < 5s) {
+                return;
+            }
+            last[id] = Clock::now();
+        }
+        if (actor->IsInCombat()) {
+            SKSE::log::info("  {:08X}: nodes missing, in combat, left alone", id);
+            return;
+        }
+        auto* armor = actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kBody);
+        if (!armor) {
+            SKSE::log::info("  {:08X}: nodes missing but no body armour to refresh", id);
+            return;
+        }
+        SKSE::log::info("  {:08X}: nodes missing, re-equipping {}", id, armor->GetName());
+        RE::ActorEquipManager::GetSingleton()->UnequipObject(actor, armor, nullptr, 1, nullptr, true, false, false);
+        Push(id, 500ms, 0, Kind::Equip, armor->GetFormID());
+    }
+
+    void Equip(RE::FormID id, RE::FormID item)
+    {
+        auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
+        auto* armor = RE::TESForm::LookupByID<RE::TESObjectARMO>(item);
+        if (actor && armor) {
+            RE::ActorEquipManager::GetSingleton()->EquipObject(actor, armor, nullptr, 1, nullptr, true, false, false);
+            Push(id, 1500ms, 0, Kind::Redraw);  // sync again on the rebuilt body
+        }
+    }
+
     // returns false when the actor should be tried again later
     bool Redraw(RE::FormID id)
     {
@@ -133,7 +198,7 @@ namespace
         const bool failed = st->synchronize_tattoos(actor, true);
         SKSE::log::info("{:08X} {}: sync {}", id, actor->GetName(), failed ? "FAILED" : "called");
         if (!failed) {
-            Push(id, 1s, 0, true);  // read the body back after the overrides ran
+            Push(id, 1s, 0, Kind::Check);  // read the body back after the overrides ran
         }
         return true;
     }
@@ -143,7 +208,8 @@ namespace
     {
         RE::FormID id;
         int        retries;
-        bool       dump;
+        Kind       kind;
+        RE::FormID item;
     };
     struct Queue
     {
@@ -157,11 +223,11 @@ namespace
         return *q;
     }
 
-    void Push(RE::FormID id, std::chrono::milliseconds delay, int retries, bool dump)
+    void Push(RE::FormID id, std::chrono::milliseconds delay, int retries, Kind kind, RE::FormID item)
     {
         {
             std::scoped_lock l(Q().lock);
-            Q().jobs.emplace(Clock::now() + delay, Job{ id, retries, dump });
+            Q().jobs.emplace(Clock::now() + delay, Job{ id, retries, kind, item });
         }
         Q().cv.notify_one();
     }
@@ -184,8 +250,10 @@ namespace
             q.jobs.erase(q.jobs.begin());
             l.unlock();
             SKSE::GetTaskInterface()->AddTask([job] {
-                if (job.dump) {
-                    Dump(job.id);
+                if (job.kind == Kind::Check) {
+                    Check(job.id);
+                } else if (job.kind == Kind::Equip) {
+                    Equip(job.id, job.item);
                 } else if (!Redraw(job.id) && job.retries > 0) {
                     Push(job.id, 2s, job.retries - 1);
                 }

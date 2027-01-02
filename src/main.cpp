@@ -45,6 +45,8 @@ namespace
     }
 
     // ---- redraw (game thread only) -------------------------------------
+    void Push(RE::FormID id, std::chrono::milliseconds delay, int retries = 5, bool dump = false);
+
     bool HasTattoos(const slavetats::Addresses* st, RE::Actor* actor)
     {
         for (const char* area : { "Body", "Face", "Hands", "Feet" }) {
@@ -56,6 +58,50 @@ namespace
             }
         }
         return false;
+    }
+
+    // ---- diagnostics: what is actually on the body -----------------------
+    void DumpGeometry(const char* node, RE::NiAVObject* obj)
+    {
+        auto* geo = obj ? obj->AsGeometry() : nullptr;
+        if (!geo) {
+            return;
+        }
+        auto* prop = geo->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get();
+        auto* shader = netimmerse_cast<RE::BSLightingShaderProperty*>(prop);
+        if (!shader || !shader->material) {
+            SKSE::log::info("    {}: no lighting shader", node);
+            return;
+        }
+        auto*       material = static_cast<RE::BSLightingShaderMaterialBase*>(shader->material);
+        const char* texture = material->textureSet ?
+                                  material->textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse) :
+                                  nullptr;
+        SKSE::log::info("    {}: hidden={} alpha={} texture={}", node, geo->GetAppCulled(), shader->alpha,
+            texture ? texture : "(none)");
+    }
+
+    void Dump(RE::FormID id)
+    {
+        auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
+        auto* root = actor ? actor->Get3D(false) : nullptr;
+        if (!root) {
+            return;
+        }
+        SKSE::log::info("  state of {:08X} {}", id, actor->GetName());
+        for (const char* name : { "Body [Ovl0]", "Body [Ovl1]", "Feet [Ovl0]" }) {
+            auto* obj = root->GetObjectByName(RE::BSFixedString(name));
+            if (!obj) {
+                SKSE::log::info("    {}: NODE MISSING", name);
+                continue;
+            }
+            DumpGeometry(name, obj);
+            if (auto* asNode = obj->AsNode()) {
+                for (auto& child : asNode->GetChildren()) {
+                    DumpGeometry(name, child.get());
+                }
+            }
+        }
     }
 
     // returns false when the actor should be tried again later
@@ -85,7 +131,10 @@ namespace
         // synchronize_tattoos does nothing unless the actor is marked changed
         g_setInt(g_domain, actor, RE::BSFixedString(".SlaveTats.updated"), 1);
         const bool failed = st->synchronize_tattoos(actor, true);
-        SKSE::log::info("{:08X} {}: sync {}", id, actor->GetName(), failed ? "FAILED" : "ok");
+        SKSE::log::info("{:08X} {}: sync {}", id, actor->GetName(), failed ? "FAILED" : "called");
+        if (!failed) {
+            Push(id, 1s, 0, true);  // read the body back after the overrides ran
+        }
         return true;
     }
 
@@ -94,6 +143,7 @@ namespace
     {
         RE::FormID id;
         int        retries;
+        bool       dump;
     };
     struct Queue
     {
@@ -107,11 +157,11 @@ namespace
         return *q;
     }
 
-    void Push(RE::FormID id, Clock::duration delay, int retries = 5)
+    void Push(RE::FormID id, std::chrono::milliseconds delay, int retries, bool dump)
     {
         {
             std::scoped_lock l(Q().lock);
-            Q().jobs.emplace(Clock::now() + delay, Job{ id, retries });
+            Q().jobs.emplace(Clock::now() + delay, Job{ id, retries, dump });
         }
         Q().cv.notify_one();
     }
@@ -134,7 +184,9 @@ namespace
             q.jobs.erase(q.jobs.begin());
             l.unlock();
             SKSE::GetTaskInterface()->AddTask([job] {
-                if (!Redraw(job.id) && job.retries > 0) {
+                if (job.dump) {
+                    Dump(job.id);
+                } else if (!Redraw(job.id) && job.retries > 0) {
                     Push(job.id, 2s, job.retries - 1);
                 }
             });
